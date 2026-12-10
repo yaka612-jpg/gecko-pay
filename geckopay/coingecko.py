@@ -205,21 +205,36 @@ class CoinGeckoClient:
                 "include_24hr_change": "true",
                 "include_last_updated_at": "true",
             },
-            ttl_sec=30,
+            ttl_sec=90,
         )
 
     def get_fiat_per_usd(self, fiat: str) -> float:
-        """Derive fiat/USD exchange rate using USD Coin or Tether via CoinGecko."""
+        """Derive fiat/USD exchange rate using CoinGecko, with live FX fallback on shared-IP 429."""
         fiat_l = fiat.lower()
         if fiat_l == "usd":
             return 1.0
-        data = self.get_simple_prices(["usd-coin"], ["usd", fiat_l])
-        usdc = data.get("usd-coin", {})
-        usd_val = float(usdc.get("usd") or 0)
-        fiat_val = float(usdc.get(fiat_l) or 0)
-        if usd_val <= 0 or fiat_val <= 0:
+        try:
+            data = self.get_simple_prices(["usd-coin"], ["usd", fiat_l])
+            usdc = data.get("usd-coin", {})
+            usd_val = float(usdc.get("usd") or 0)
+            fiat_val = float(usdc.get(fiat_l) or 0)
+            if usd_val > 0 and fiat_val > 0:
+                return fiat_val / usd_val
+        except CoinGeckoError as exc:
+            if exc.status_code != 429:
+                raise
+
+        # Live FX fallback when public-tier CoinGecko IP is rate-limited
+        fx = self._fetch_cached_json(
+            "https://open.er-api.com/v6/latest/USD",
+            {"Accept": "application/json", "User-Agent": "GeckoPay/0.1"},
+            "open-er-api",
+            ttl_sec=600,
+        )
+        rate = _to_float_or_none((fx.get("rates") or {}).get(fiat.upper()))
+        if not rate or rate <= 0:
             raise CoinGeckoError(f"Fiat rate unavailable for {fiat.upper()}")
-        return fiat_val / usd_val
+        return rate
 
     def get_onchain_token_price(self, mint_address: str) -> dict[str, Any]:
         """Fetch live onchain USD price and 24h metrics for any Solana mint."""
@@ -392,13 +407,16 @@ class CoinGeckoClient:
         sparkline: list[float] = []
 
         if curated:
-            prices = self.get_simple_prices([curated["coingecko_id"]], ["usd", fiat_l])
-            entry = prices.get(curated["coingecko_id"], {})
-            token_price_usd = _to_float_or_none(entry.get("usd"))
-            change_24h_pct = _to_float_or_none(entry.get("usd_24h_change"))
+            try:
+                all_ids = [t["coingecko_id"] for t in CURATED_SOLANA_TOKENS]
+                prices = self.get_simple_prices(all_ids, ["usd"])
+                entry = prices.get(curated["coingecko_id"], {})
+                token_price_usd = _to_float_or_none(entry.get("usd"))
+                change_24h_pct = _to_float_or_none(entry.get("usd_24h_change"))
+            except CoinGeckoError:
+                token_price_usd = None
             try:
                 series = self.get_market_chart_7d(curated["coingecko_id"])
-                # Sample up to 28 points cleanly
                 step = max(1, len(series) // 28)
                 sparkline = [float(f"{pt[1]:.6g}") for pt in series[::step]][-28:]
             except CoinGeckoError:
@@ -460,13 +478,20 @@ class CoinGeckoClient:
         simple_map: dict[str, dict[str, Any]] = {}
         if curated_present:
             ids = sorted({c["coingecko_id"] for c in curated_present})
-            simple_map = self.get_simple_prices(ids, ["usd", fiat_l])
+            try:
+                simple_map = self.get_simple_prices(ids, ["usd", fiat_l])
+            except CoinGeckoError:
+                simple_map = {}
 
-        # 2. Batch-price any non-curated SPL/Token-2022 mints via GeckoTerminal multi endpoint (up to 30)
+        # 2. Batch-price any non-curated (or rate-limited) SPL/Token-2022 mints via GeckoTerminal multi endpoint
         extra_mints = [
             h["mint"]
             for h in holdings
-            if h["mint"] not in CURATED_BY_MINT and h["ui_amount"] > 0
+            if h["ui_amount"] > 0
+            and (
+                h["mint"] not in CURATED_BY_MINT
+                or CURATED_BY_MINT[h["mint"]]["coingecko_id"] not in simple_map
+            )
         ][:30]
         extra_meta: dict[str, dict[str, Any]] = {}
         if extra_mints:
@@ -520,7 +545,7 @@ class CoinGeckoClient:
                 entry = simple_map.get(curated["coingecko_id"], {})
                 price_usd = _to_float_or_none(entry.get("usd"))
                 change_24h = _to_float_or_none(entry.get("usd_24h_change"))
-            elif mint in extra_meta:
+            if price_usd is None and mint in extra_meta:
                 price_usd = extra_meta[mint].get("price_usd")
 
             usd_val = round(ui_amt * price_usd, 4) if price_usd else 0.0
