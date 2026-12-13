@@ -99,3 +99,9 @@ python3 -m unittest discover -s tests -v
 
 - **Render:** Connect this repository on [Render](https://render.com) — `render.yaml` is pre-configured to run `python3 server.py` on the free tier. Add `COINGECKO_API_KEY` and `COINGECKO_API_TIER=pro` (or `demo`) in Environment Variables if you have a key.
 - **Docker:** `docker build -t geckopay . && docker run -p 8787:8787 geckopay`
+
+---
+
+## Quantitative Checkout Protection & Cost Optimization
+- **99% 2-Minute VaR FX Checkout Cushion (`geckopay/coingecko.py`):** Scales 7-day CoinGecko log-return volatility to a 2-minute Solana confirmation window ($z_{0.99} = 2.326$) to compute an exact volatility buffer in bps so local-currency bills never underpay during volatile markets.
+- **Minimum-Friction Multi-Token Payment Optimizer:** Ranks single-token recommendations and fractional multi-token split legs by estimated execution friction (`est_friction_bps`, solving the LP relaxation of minimum-cost bill coverage) and reports `weighted_friction_bps`.

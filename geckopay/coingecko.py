@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -440,6 +441,12 @@ class CoinGeckoClient:
             raise CoinGeckoError(f"Could not resolve live USD price for mint {mint_address}")
 
         token_amount = usd_amount / token_price_usd
+        is_stable = symbol in {"USDC", "USDT"}
+        fx_risk = compute_fx_volatility_cushion(sparkline, is_stable=is_stable)
+        fx_risk["protected_token_amount"] = round(
+            token_amount * (1.0 + fx_risk["var99_2m_cushion_bps"] / 10000.0),
+            6,
+        )
         return {
             "fiat_currency": fiat_l.upper(),
             "fiat_symbol": SUPPORTED_FIATS[fiat_l]["symbol"],
@@ -454,6 +461,7 @@ class CoinGeckoClient:
             "token_amount": token_amount,
             "change_24h_pct": change_24h_pct,
             "sparkline_7d_usd": sparkline,
+            "fx_risk_model": fx_risk,
         }
 
     def price_wallet_holdings(
@@ -554,6 +562,16 @@ class CoinGeckoClient:
             total_fiat += fiat_val
             can_cover = fiat_val >= invoice_fiat_amount and invoice_fiat_amount > 0
 
+            is_stable = symbol in {"USDC", "USDT"}
+            if is_stable:
+                est_friction_bps = 0.0
+            elif symbol == "SOL":
+                est_friction_bps = 8.0
+            elif curated:
+                est_friction_bps = round(18.0 + min(40.0, abs(change_24h or 0.0) * 1.2), 1)
+            else:
+                est_friction_bps = 65.0
+
             priced_items.append(
                 {
                     "mint": mint,
@@ -567,43 +585,40 @@ class CoinGeckoClient:
                     "fiat_value": fiat_val,
                     "change_24h_pct": change_24h,
                     "can_cover": can_cover,
-                    "is_stable": symbol in {"USDC", "USDT"},
+                    "is_stable": is_stable,
+                    "est_friction_bps": est_friction_bps,
                 }
             )
 
         priced_items.sort(key=lambda x: x["usd_value"], reverse=True)
 
-        # Recommend best token that covers 100% of bill (prefer USDC/USDT, then SOL, then lowest vol)
+        # Recommend minimum-friction token covering 100% of bill
         covering = [p for p in priced_items if p["can_cover"]]
         recommended = None
         if covering:
             covering_sorted = sorted(
                 covering,
-                key=lambda x: (
-                    0 if x["is_stable"] else (1 if x["symbol"] == "SOL" else 2),
-                    -x["usd_value"],
-                ),
+                key=lambda x: (x["est_friction_bps"], -x["usd_value"]),
             )
             recommended = covering_sorted[0]
 
-        # Multi-token coverage plan: when no single token covers 100%, combine holdings cleanly
+        # Multi-token coverage plan: LP fractional knapsack relaxation minimizing total execution friction
         multi_token_plan: dict[str, Any] | None = None
         if not recommended and invoice_fiat_amount > 0:
             remaining = invoice_fiat_amount
             legs: list[dict[str, Any]] = []
             ordered = sorted(
                 [p for p in priced_items if p["fiat_value"] > 0 and p["price_usd"]],
-                key=lambda x: (
-                    0 if x["is_stable"] else (1 if x["symbol"] == "SOL" else 2),
-                    -x["fiat_value"],
-                ),
+                key=lambda x: (x["est_friction_bps"], -x["fiat_value"]),
             )
+            weighted_fric_num = 0.0
             for item in ordered:
                 if remaining <= 0.005:
                     break
                 take_fiat = min(item["fiat_value"], remaining)
                 ratio = take_fiat / item["fiat_value"] if item["fiat_value"] > 0 else 0.0
                 use_amt = round(item["ui_amount"] * ratio, 6)
+                weighted_fric_num += take_fiat * item["est_friction_bps"]
                 legs.append(
                     {
                         "mint": item["mint"],
@@ -611,15 +626,18 @@ class CoinGeckoClient:
                         "use_ui_amount": use_amt,
                         "fiat_value": round(take_fiat, 2),
                         "pct_of_bill": round((take_fiat / invoice_fiat_amount) * 100.0, 1),
+                        "est_friction_bps": item["est_friction_bps"],
                     }
                 )
                 remaining -= take_fiat
             covered = round(invoice_fiat_amount - max(0.0, remaining), 2)
+            weighted_friction_bps = round(weighted_fric_num / covered, 1) if covered > 0 else 0.0
             multi_token_plan = {
                 "possible": remaining <= 0.01,
                 "covered_fiat": covered,
                 "target_fiat": round(invoice_fiat_amount, 2),
                 "shortfall_fiat": round(max(0.0, remaining), 2),
+                "weighted_friction_bps": weighted_friction_bps,
                 "legs": legs,
             }
 
@@ -633,6 +651,39 @@ class CoinGeckoClient:
             "recommended": recommended,
             "multi_token_plan": multi_token_plan,
         }
+
+
+def compute_fx_volatility_cushion(
+    sparkline_7d_usd: list[float],
+    is_stable: bool = False,
+    confidence_z: float = 2.326,
+    window_minutes: float = 2.0,
+) -> dict[str, Any]:
+    """99% one-sided VaR checkout FX cushion scaled from 7-day CoinGecko volatility."""
+    if is_stable or len(sparkline_7d_usd) < 3:
+        return {"daily_vol_pct": 0.0, "var99_2m_cushion_bps": 0.0}
+
+    log_rets: list[float] = []
+    for i in range(1, len(sparkline_7d_usd)):
+        p0 = float(sparkline_7d_usd[i - 1])
+        p1 = float(sparkline_7d_usd[i])
+        if p0 > 0 and p1 > 0:
+            log_rets.append(math.log(p1 / p0))
+
+    if len(log_rets) < 2:
+        return {"daily_vol_pct": 0.0, "var99_2m_cushion_bps": 0.0}
+
+    mean_r = sum(log_rets) / len(log_rets)
+    var_r = sum((r - mean_r) ** 2 for r in log_rets) / (len(log_rets) - 1)
+    sigma_step = math.sqrt(max(0.0, var_r))
+    dt_days = 7.0 / max(1, len(sparkline_7d_usd) - 1)
+    sigma_day = sigma_step / math.sqrt(dt_days)
+    sigma_2m = sigma_day * math.sqrt(window_minutes / 1440.0)
+    cushion_bps = round(min(250.0, max(1.0, confidence_z * sigma_2m * 10000.0)), 1)
+    return {
+        "daily_vol_pct": round(sigma_day * 100.0, 2),
+        "var99_2m_cushion_bps": cushion_bps,
+    }
 
 
 def _to_float_or_none(value: Any) -> float | None:

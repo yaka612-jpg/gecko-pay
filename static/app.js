@@ -120,8 +120,11 @@ async function refreshQuote() {
       q.change_24h_pct !== null && q.change_24h_pct !== undefined
         ? ` • 24h: ${q.change_24h_pct >= 0 ? "+" : ""}${q.change_24h_pct.toFixed(2)}%`
         : "";
+    const fxBuf = q.fx_risk_model && q.fx_risk_model.var99_2m_cushion_bps > 0
+      ? ` • 99% 2m FX Buffer: ±${q.fx_risk_model.var99_2m_cushion_bps} bps`
+      : "";
     $("quoteSubtext").textContent =
-      `1 ${q.symbol} = $${q.token_price_usd.toLocaleString(undefined, { maximumFractionDigits: 6 })} USD (~$${q.usd_amount.toFixed(2)} total)${changeText}`;
+      `1 ${q.symbol} = $${q.token_price_usd.toLocaleString(undefined, { maximumFractionDigits: 6 })} USD (~$${q.usd_amount.toFixed(2)} total)${changeText}${fxBuf}`;
 
     const routeEl = $("swapRouteText");
     if (data.swap_route) {
@@ -381,8 +384,9 @@ async function scanWalletHoldings() {
     const rec = res.recommended;
     const planBox = $("multiTokenPlanBox");
     if (rec) {
+      const fricTxt = rec.est_friction_bps !== undefined ? ` (~${rec.est_friction_bps} bps friction)` : "";
       $("walletScanSummary").textContent =
-        `Total: ${res.fiat_symbol}${res.total_fiat_value.toLocaleString()} ${res.fiat_currency} • Recommended: ${rec.symbol} (covers 100%)`;
+        `Total: ${res.fiat_symbol}${res.total_fiat_value.toLocaleString()} ${res.fiat_currency} • Optimal Min-Friction: ${rec.symbol}${fricTxt}`;
       planBox.classList.add("hidden");
     } else {
       $("walletScanSummary").textContent =
@@ -393,9 +397,10 @@ async function scanWalletHoldings() {
           .slice(0, 4)
           .map((l) => `${l.use_ui_amount} ${l.symbol} (${l.pct_of_bill}%)`)
           .join(" + ");
+        const wFric = plan.weighted_friction_bps !== undefined ? ` (~${plan.weighted_friction_bps} bps weighted friction)` : "";
         if (plan.possible) {
           planBox.className = "status-banner success";
-          planBox.textContent = `Multi-token split covers 100%: ${parts}`;
+          planBox.textContent = `Optimal Min-Friction Split covers 100%${wFric}: ${parts}`;
         } else {
           planBox.className = "status-banner info";
           planBox.textContent =

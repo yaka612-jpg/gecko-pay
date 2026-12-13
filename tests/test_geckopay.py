@@ -494,6 +494,13 @@ class GeckoPayHTTPTests(unittest.TestCase):
         self.assertIsNone(scan["recommended"])
         self.assertTrue(scan["multi_token_plan"]["possible"])
         self.assertEqual(len(scan["multi_token_plan"]["legs"]), 2)
+        self.assertIn("weighted_friction_bps", scan["multi_token_plan"])
+        self.assertIn("est_friction_bps", scan["holdings"][0])
+
+        status, qres, _ = self._req(f"/api/quote?fiat=HKD&amount=300&mint={SOL_MINT}")
+        self.assertEqual(status, 200)
+        self.assertIn("fx_risk_model", qres["quote"])
+        self.assertGreaterEqual(qres["quote"]["fx_risk_model"]["var99_2m_cushion_bps"], 0.0)
 
 
 if __name__ == "__main__":
