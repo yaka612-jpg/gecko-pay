@@ -502,6 +502,17 @@ class GeckoPayHTTPTests(unittest.TestCase):
         self.assertIn("fx_risk_model", qres["quote"])
         self.assertGreaterEqual(qres["quote"]["fx_risk_model"]["var99_2m_cushion_bps"], 0.0)
 
+        # 3. Instant Demo Pay settles Friend 2 without requiring Phantom Devnet SOL
+        status, demo_res, _ = self._req(
+            f"/api/invoices/{shares[1]['id']}/demo-pay",
+            method="POST",
+            body={"token_symbol": "USDC", "token_amount": 12.82, "usd_amount": 12.82},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(demo_res["simulated"])
+        self.assertEqual(demo_res["invoice"]["status"], "paid")
+        self.assertTrue(demo_res["invoice"]["tx_signature"].startswith("DEMO-SIM-"))
+
 
 if __name__ == "__main__":
     unittest.main()

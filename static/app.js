@@ -44,11 +44,12 @@ async function apiJson(url, options = {}) {
 }
 
 function switchTab(tab) {
-  const isPay = tab === "pay";
-  $("viewPay").classList.toggle("hidden", !isPay);
-  $("viewRequest").classList.toggle("hidden", isPay);
-  $("tabPay").classList.toggle("active", isPay);
-  $("tabRequest").classList.toggle("active", !isPay);
+  $("viewPay").classList.toggle("hidden", tab !== "pay");
+  $("viewOptimizer").classList.toggle("hidden", tab !== "optimizer");
+  $("viewRequest").classList.toggle("hidden", tab !== "request");
+  $("tabPay").classList.toggle("active", tab === "pay");
+  $("tabOptimizer").classList.toggle("active", tab === "optimizer");
+  $("tabRequest").classList.toggle("active", tab === "request");
 }
 
 function renderTokenPills() {
@@ -120,11 +121,26 @@ async function refreshQuote() {
       q.change_24h_pct !== null && q.change_24h_pct !== undefined
         ? ` • 24h: ${q.change_24h_pct >= 0 ? "+" : ""}${q.change_24h_pct.toFixed(2)}%`
         : "";
-    const fxBuf = q.fx_risk_model && q.fx_risk_model.var99_2m_cushion_bps > 0
-      ? ` • 99% 2m FX Buffer: ±${q.fx_risk_model.var99_2m_cushion_bps} bps`
-      : "";
+    const fxBufVal = q.fx_risk_model && q.fx_risk_model.var99_2m_cushion_bps > 0
+      ? q.fx_risk_model.var99_2m_cushion_bps
+      : 0;
+    const shieldEl = $("rateShieldBadge");
+    if (shieldEl) {
+      if (fxBufVal > 0) {
+        shieldEl.textContent = `🛡️ 2-Min Rate Shield (±${fxBufVal} bps)`;
+        shieldEl.classList.remove("hidden");
+      } else {
+        shieldEl.textContent = "🛡️ Stable Rate (0 bps swing)";
+        shieldEl.classList.remove("hidden");
+      }
+    }
+    const fxMathEl = $("fxMathDetail");
+    if (fxMathEl && q.fx_risk_model) {
+      fxMathEl.textContent =
+        `Quant FX Risk Model: 99% 2-minute VaR cushion = ±${fxBufVal} bps (est. daily volatility ${q.fx_risk_model.daily_vol_pct ?? 0}%).`;
+    }
     $("quoteSubtext").textContent =
-      `1 ${q.symbol} = $${q.token_price_usd.toLocaleString(undefined, { maximumFractionDigits: 6 })} USD (~$${q.usd_amount.toFixed(2)} total)${changeText}${fxBuf}`;
+      `1 ${q.symbol} = $${q.token_price_usd.toLocaleString(undefined, { maximumFractionDigits: 6 })} USD (~$${q.usd_amount.toFixed(2)} total)${changeText}`;
 
     const routeEl = $("swapRouteText");
     if (data.swap_route) {
@@ -188,7 +204,9 @@ function renderActiveInvoice() {
 
   const fiatMeta = state.health?.supported_fiats?.[inv.fiat_currency.toLowerCase()] || { symbol: "" };
   $("invoiceLabel").textContent = inv.label;
-  $("invoiceFiatHero").textContent = `${fiatMeta.symbol}${Number(inv.fiat_amount).toFixed(2)} ${inv.fiat_currency}`;
+  const heroTxt = `${fiatMeta.symbol}${Number(inv.fiat_amount).toFixed(2)} ${inv.fiat_currency}`;
+  $("invoiceFiatHero").textContent = heroTxt;
+  if ($("optBillSummary")) $("optBillSummary").textContent = `${inv.label} (${heroTxt})`;
   $("invoiceMeta").textContent =
     `To: ${inv.merchant_wallet.slice(0, 6)}...${inv.merchant_wallet.slice(-6)} • Memo: ${inv.memo}`;
 
@@ -203,9 +221,22 @@ function renderActiveInvoice() {
   renderSplitGroup(inv);
 
   if (isPaid) {
-    $("receiptTxSig").textContent = inv.tx_signature || "";
-    const clusterParam = state.health?.solana_cluster === "mainnet-beta" ? "" : "?cluster=devnet";
-    $("receiptExplorerLink").href = `https://explorer.solana.com/tx/${inv.tx_signature}${clusterParam}`;
+    const sig = inv.tx_signature || "";
+    $("receiptTxSig").textContent = sig;
+    const isDemo = sig.startsWith("DEMO-SIM-");
+    if ($("receiptBanner")) {
+      $("receiptBanner").innerHTML = isDemo
+        ? "<strong>Instant Demo Payment Complete</strong> — Split progress &amp; receipt updated."
+        : "<strong>Payment Verified On-Chain</strong> — Receipt recorded.";
+    }
+    const expLink = $("receiptExplorerLink");
+    if (isDemo) {
+      expLink.classList.add("hidden");
+    } else {
+      expLink.classList.remove("hidden");
+      const clusterParam = state.health?.solana_cluster === "mainnet-beta" ? "" : "?cluster=devnet";
+      expLink.href = `https://explorer.solana.com/tx/${sig}${clusterParam}`;
+    }
   } else {
     refreshQuote();
   }
@@ -248,6 +279,22 @@ async function renderSplitGroup(inv) {
       pills.appendChild(btn);
     }
     box.classList.remove("hidden");
+    const nextBtn = $("nextFriendBtn");
+    if (nextBtn) {
+      const nextUnpaid = (grp.shares || []).find((s) => s.status !== "paid" && s.id !== inv.id);
+      if (inv.status === "paid" && nextUnpaid) {
+        nextBtn.textContent = `Pay Friend ${nextUnpaid.split_index}'s Share →`;
+        nextBtn.onclick = async () => {
+          const fetched = await apiJson(`/api/invoices/${encodeURIComponent(nextUnpaid.id)}`);
+          state.activeInvoice = fetched.invoice;
+          window.history.replaceState({}, "", `/pay/${nextUnpaid.id}`);
+          renderActiveInvoice();
+        };
+        nextBtn.classList.remove("hidden");
+      } else {
+        nextBtn.classList.add("hidden");
+      }
+    }
   } catch {
     box.classList.add("hidden");
   }
@@ -383,14 +430,18 @@ async function scanWalletHoldings() {
     const res = await apiJson(`/api/wallet-scan?${qs.toString()}`);
     const rec = res.recommended;
     const planBox = $("multiTokenPlanBox");
+    const sumEl = $("walletScanSummary");
+    sumEl.classList.remove("hidden");
     if (rec) {
-      const fricTxt = rec.est_friction_bps !== undefined ? ` (~${rec.est_friction_bps} bps friction)` : "";
-      $("walletScanSummary").textContent =
-        `Total: ${res.fiat_symbol}${res.total_fiat_value.toLocaleString()} ${res.fiat_currency} • Optimal Min-Friction: ${rec.symbol}${fricTxt}`;
+      const fricTxt = rec.est_friction_bps !== undefined ? ` (~${(rec.est_friction_bps / 100).toFixed(2)}% est. swap cost)` : "";
+      sumEl.className = "status-banner success";
+      sumEl.textContent =
+        `💡 Best Choice: Pay with ${rec.symbol}${fricTxt} — covers 100% of this bill! (Wallet total: ${res.fiat_symbol}${res.total_fiat_value.toLocaleString()} ${res.fiat_currency})`;
       planBox.classList.add("hidden");
     } else {
-      $("walletScanSummary").textContent =
-        `Total: ${res.fiat_symbol}${res.total_fiat_value.toLocaleString()} ${res.fiat_currency} • No single token covers full bill.`;
+      sumEl.className = "status-banner info";
+      sumEl.textContent =
+        `Wallet total: ${res.fiat_symbol}${res.total_fiat_value.toLocaleString()} ${res.fiat_currency} • No single token covers the full bill.`;
       const plan = res.multi_token_plan;
       if (plan && plan.legs && plan.legs.length > 0) {
         const parts = plan.legs
@@ -431,6 +482,7 @@ async function scanWalletHoldings() {
         state.selectedMint = h.mint;
         $("customMintInput").value = h.mint;
         renderTokenPills();
+        switchTab("pay");
         refreshQuote();
       });
       container.appendChild(row);
@@ -576,7 +628,91 @@ async function init() {
   }
 
   $("tabPay").addEventListener("click", () => switchTab("pay"));
+  $("tabOptimizer").addEventListener("click", () => switchTab("optimizer"));
   $("tabRequest").addEventListener("click", () => switchTab("request"));
+
+  $("trySplitDinnerBtn").addEventListener("click", async () => {
+    try {
+      const created = await apiJson("/api/invoices", {
+        method: "POST",
+        body: JSON.stringify({
+          label: "Team Dinner (Central)",
+          fiat_currency: "HKD",
+          fiat_amount: 300,
+          merchant_wallet: DEMO_DEVNET_MERCHANT,
+          split_count: 3,
+        }),
+      });
+      state.activeInvoice = created.invoice;
+      window.history.replaceState({}, "", `/pay/${created.invoice.id}`);
+      await reloadInvoices();
+      switchTab("pay");
+      renderActiveInvoice();
+      showNotice("Created HK$300 dinner split 3 ways (HK$100 each)! Click 'Instant Demo Pay' to watch the progress bar fill up.", "success");
+    } catch (err) {
+      showNotice(err.message, "error");
+    }
+  });
+
+  $("tryCoffeeBtn").addEventListener("click", async () => {
+    try {
+      const created = await apiJson("/api/invoices", {
+        method: "POST",
+        body: JSON.stringify({
+          label: "Morning Coffee & Croissant",
+          fiat_currency: "USD",
+          fiat_amount: 15,
+          merchant_wallet: DEMO_DEVNET_MERCHANT,
+          split_count: 1,
+        }),
+      });
+      state.activeInvoice = created.invoice;
+      window.history.replaceState({}, "", `/pay/${created.invoice.id}`);
+      await reloadInvoices();
+      switchTab("pay");
+      renderActiveInvoice();
+    } catch (err) {
+      showNotice(err.message, "error");
+    }
+  });
+
+  $("goOptimizerBtn").addEventListener("click", () => {
+    switchTab("optimizer");
+    if (!$("scanWalletInput").value.trim()) {
+      $("scanWalletInput").value = "vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg";
+      $("scanNetworkSelect").value = "mainnet";
+    }
+    scanWalletHoldings();
+  });
+
+  $("demoPayBtn").addEventListener("click", async () => {
+    const inv = state.activeInvoice;
+    if (!inv) return;
+    const btn = $("demoPayBtn");
+    btn.disabled = true;
+    btn.textContent = "Settling...";
+    try {
+      const q = state.latestQuote;
+      const res = await apiJson(`/api/invoices/${encodeURIComponent(inv.id)}/demo-pay`, {
+        method: "POST",
+        body: JSON.stringify({
+          token_symbol: q?.symbol || "USDC",
+          token_mint: q?.mint || SOL_MINT,
+          token_amount: q?.token_amount || 0,
+          usd_amount: q?.usd_amount || 0,
+        }),
+      });
+      state.activeInvoice = res.invoice;
+      await reloadInvoices();
+      renderActiveInvoice();
+      showNotice("Instant Demo Payment settled! Split bill progress & receipt updated.", "success");
+    } catch (err) {
+      showNotice(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "⚡ Instant Demo Pay";
+    }
+  });
   $("connectWalletBtn").addEventListener("click", connectWallet);
   $("airdropBtn").addEventListener("click", handleAirdrop);
   $("scanWalletBtn").addEventListener("click", scanWalletHoldings);

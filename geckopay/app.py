@@ -6,6 +6,7 @@ import json
 import mimetypes
 import re
 import urllib.parse
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -358,6 +359,36 @@ class GeckoPayApp:
             "verification": verification,
             "invoice": updated,
         }
+
+    def handle_demo_pay_invoice(
+        self, invoice_id: str, body: dict[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
+        """Instant Demo Mode settlement so users/judges without Phantom Devnet SOL can test split-bill receipts."""
+        invoice = self.store.get_invoice(invoice_id)
+        if not invoice:
+            return 404, {"error": "Invoice not found."}
+        if invoice["status"] == "paid":
+            return 200, {"simulated": True, "invoice": invoice}
+
+        token_symbol = str(body.get("token_symbol") or "USDC").strip()[:16] or "USDC"
+        token_mint = str(body.get("token_mint") or USDC_MINT).strip() or USDC_MINT
+        try:
+            token_amount = float(body.get("token_amount") or 0.0)
+            usd_amount = float(body.get("usd_amount") or 0.0)
+        except (TypeError, ValueError):
+            token_amount, usd_amount = 0.0, 0.0
+
+        tx_sig = f"DEMO-SIM-{uuid.uuid4().hex[:24]}"
+        updated = self.store.mark_paid(
+            invoice_id=invoice_id,
+            tx_signature=tx_sig,
+            payer_wallet="DemoPayer111111111111111111111111111111111",
+            paid_token_symbol=token_symbol,
+            paid_token_mint=token_mint,
+            paid_token_amount=token_amount,
+            paid_usd_amount=usd_amount,
+        )
+        return 200, {"simulated": True, "invoice": updated}
 
     def handle_action_get(
         self, invoice_id: str | None, host_header: str
@@ -720,6 +751,12 @@ def make_handler(app: GeckoPayApp) -> type[BaseHTTPRequestHandler]:
             m_verify = re.fullmatch(r"/api/invoices/([A-Za-z0-9_-]+)/verify", path)
             if m_verify:
                 code, payload = app.handle_verify_invoice(m_verify.group(1), body)
+                self._send_json(code, payload)
+                return
+
+            m_demo = re.fullmatch(r"/api/invoices/([A-Za-z0-9_-]+)/demo-pay", path)
+            if m_demo:
+                code, payload = app.handle_demo_pay_invoice(m_demo.group(1), body)
                 self._send_json(code, payload)
                 return
 
