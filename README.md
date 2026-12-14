@@ -1,5 +1,7 @@
 # GeckoPay — Local-Currency Solana Pay Checkout with Plain-English Token Safety
 
+- **Demo Video (1080p Full-HD Walkthrough):** https://youtu.be/0968wugdm9s
+
 > **Price in your local currency. Pay with any Solana token. Get a plain-English liquidity & safety check before you sign.**
 
 Built from scratch during the **Long Tail: Consumer Apps with CoinGecko Data** hackathon (Dec 2026).
